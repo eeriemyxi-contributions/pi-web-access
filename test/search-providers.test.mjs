@@ -32,6 +32,8 @@ function runChild(script, env) {
 		"FIRECRAWL_API_KEY",
 		"JINA_API_KEY",
 		"SEARXNG_BASE_URL",
+		"SEARXNG_BASE_URLS",
+		"SEARXNG_STATE_PATH",
 		"EXA_API_KEY",
 		"EXA_BASE_URL",
 		"PERPLEXITY_API_KEY",
@@ -731,6 +733,143 @@ test("malformed SearXNG SSRF config fails before hosted auto fallback", async ()
 	const output = JSON.parse(child.stdout.trim());
 	assert.equal(output.ok, false);
 	assert.match(output.error, /Invalid CIDR notation in ssrf\.allowRanges/);
+});
+
+test("SearXNG pool falls over to the next instance and remembers the blocked one", async () => {
+	const home = await mkdtemp(join(tmpdir(), "pi-web-access-searxng-pool-"));
+	const child = runChild(`
+		const { writeFileSync } = await import("node:fs");
+		writeFileSync(${JSON.stringify(home)} + "/web-search.json", JSON.stringify({
+			searxngBaseUrls: ["http://127.0.0.1:8443", "http://127.0.0.1:8444"],
+			ssrf: { allowRanges: ["127.0.0.1"] },
+		}));
+		const calls = [];
+		globalThis.fetch = async (url) => {
+			const urlText = String(url);
+			calls.push(urlText);
+			if (urlText.startsWith("http://127.0.0.1:8443")) return new Response("<h1>Too Many Requests</h1>", { status: 429 });
+			return new Response(JSON.stringify({ results: [{ title: "Second", url: "https://docs.example.com/second", content: "second" }] }), { status: 200, headers: { "content-type": "application/json" } });
+		};
+		const { searchWithSearXNG } = await import(${JSON.stringify(searxngModuleUrl)});
+		const first = await searchWithSearXNG("first");
+		const firstCalls = calls.slice();
+		calls.length = 0;
+		const second = await searchWithSearXNG("second");
+		const state = JSON.parse((await import("node:fs")).readFileSync(${JSON.stringify(home)} + "/searxng-state.json", "utf-8"));
+		console.log(JSON.stringify({ first, firstCalls, second, secondCalls: calls, state }));
+	`, {
+		HOME: home,
+		USERPROFILE: home,
+		PI_CODING_AGENT_DIR: home,
+		SEARXNG_STATE_PATH: join(home, "searxng-state.json"),
+	});
+
+	assert.equal(child.status, 0, child.stderr);
+	const output = JSON.parse(child.stdout.trim());
+	assert.deepEqual(output.first.results, [{ title: "Second", url: "https://docs.example.com/second", snippet: "second" }]);
+	assert.deepEqual(output.firstCalls, [
+		"http://127.0.0.1:8443/search?q=first&format=json",
+		"http://127.0.0.1:8444/search?q=first&format=json",
+	]);
+	// The rate-limited instance is cooling down, so the second search skips it.
+	assert.deepEqual(output.secondCalls, ["http://127.0.0.1:8444/search?q=second&format=json"]);
+	const blocked = output.state.instances["http://127.0.0.1:8443"];
+	assert.equal(blocked.failures, 1);
+	assert.ok(blocked.cooldownUntil > Date.now());
+	assert.match(blocked.lastError, /429/);
+});
+
+test("SearXNG pool reads the HTML page when JSON is refused and skips JSON next time", async () => {
+	const home = await mkdtemp(join(tmpdir(), "pi-web-access-searxng-html-"));
+	const child = runChild(`
+		const { writeFileSync } = await import("node:fs");
+		writeFileSync(${JSON.stringify(home)} + "/web-search.json", JSON.stringify({
+			searxngBaseUrls: ["http://127.0.0.1:8443"],
+		}));
+		const calls = [];
+		globalThis.fetch = async (url) => {
+			const urlText = String(url);
+			calls.push(urlText);
+			if (urlText.includes("format=json")) {
+				return new Response("<html><body>403 Forbidden</body></html>", { status: 403, headers: { "content-type": "text/html" } });
+			}
+			return new Response('<html><body><article class="result result-default"><h3><a href="https://example.com/page" class="url_header">Page title</a></h3><p class="content">snippet <span class="highlight">here</span></p></article></body></html>', { status: 200, headers: { "content-type": "text/html" } });
+		};
+		const { searchWithSearXNG } = await import(${JSON.stringify(searxngModuleUrl)});
+		const first = await searchWithSearXNG("first");
+		const firstCalls = calls.slice();
+		calls.length = 0;
+		const second = await searchWithSearXNG("second");
+		console.log(JSON.stringify({ first, firstCalls, second, secondCalls: calls }));
+	`, {
+		HOME: home,
+		USERPROFILE: home,
+		PI_CODING_AGENT_DIR: home,
+		SEARXNG_STATE_PATH: join(home, "searxng-state.json"),
+	});
+
+	assert.equal(child.status, 0, child.stderr);
+	const output = JSON.parse(child.stdout.trim());
+	assert.deepEqual(output.first.results, [{ title: "Page title", url: "https://example.com/page", snippet: "snippet here" }]);
+	assert.equal(output.firstCalls.length, 2);
+	assert.deepEqual(output.second.results, output.first.results);
+	assert.deepEqual(output.secondCalls, ["http://127.0.0.1:8443/search?q=second"]);
+});
+
+test("SearXNG pool treats an anti-bot page as a failed instance instead of empty results", async () => {
+	const home = await mkdtemp(join(tmpdir(), "pi-web-access-searxng-botwall-"));
+	const child = runChild(`
+		const { writeFileSync } = await import("node:fs");
+		writeFileSync(${JSON.stringify(home)} + "/web-search.json", JSON.stringify({
+			searxngBaseUrls: ["http://127.0.0.1:8443", "http://127.0.0.1:8444"],
+		}));
+		const calls = [];
+		globalThis.fetch = async (url) => {
+			const urlText = String(url);
+			calls.push(urlText);
+			if (urlText.startsWith("http://127.0.0.1:8443")) {
+				return new Response('<html><body><h1>Checking your browser…</h1><p>Please enable JavaScript.</p></body></html>', { status: 200, headers: { "content-type": "text/html" } });
+			}
+			return new Response(JSON.stringify({ results: [{ title: "Working", url: "https://docs.example.com/working", content: "ok" }] }), { status: 200, headers: { "content-type": "application/json" } });
+		};
+		const { searchWithSearXNG } = await import(${JSON.stringify(searxngModuleUrl)});
+		const result = await searchWithSearXNG("bot wall");
+		const state = JSON.parse((await import("node:fs")).readFileSync(${JSON.stringify(home)} + "/searxng-state.json", "utf-8"));
+		console.log(JSON.stringify({ calls, result, state }));
+	`, {
+		HOME: home,
+		USERPROFILE: home,
+		PI_CODING_AGENT_DIR: home,
+		SEARXNG_STATE_PATH: join(home, "searxng-state.json"),
+	});
+
+	assert.equal(child.status, 0, child.stderr);
+	const output = JSON.parse(child.stdout.trim());
+	assert.equal(output.result.results.length, 1);
+	assert.equal(output.result.results[0].title, "Working");
+	assert.ok(output.calls.some((call) => call.startsWith("http://127.0.0.1:8444")));
+	assert.match(output.state.instances["http://127.0.0.1:8443"].lastError, /bot check/);
+});
+
+test("SearXNG pool reports empty results from a healthy instance instead of failing", async () => {
+	const home = await mkdtemp(join(tmpdir(), "pi-web-access-searxng-empty-"));
+	const child = runChild(`
+		const { writeFileSync } = await import("node:fs");
+		writeFileSync(${JSON.stringify(home)} + "/web-search.json", JSON.stringify({ searxngBaseUrl: "http://127.0.0.1:8443" }));
+		globalThis.fetch = async () => new Response(JSON.stringify({ results: [] }), { status: 200, headers: { "content-type": "application/json" } });
+		const { searchWithSearXNG } = await import(${JSON.stringify(searxngModuleUrl)});
+		const result = await searchWithSearXNG("nothing");
+		console.log(JSON.stringify({ result }));
+	`, {
+		HOME: home,
+		USERPROFILE: home,
+		PI_CODING_AGENT_DIR: home,
+		SEARXNG_STATE_PATH: join(home, "searxng-state.json"),
+	});
+
+	assert.equal(child.status, 0, child.stderr);
+	const output = JSON.parse(child.stdout.trim());
+	assert.deepEqual(output.result, { answer: "", results: [] });
 });
 
 test("auto provider falls through to Tavily after unavailable earlier providers", async () => {
