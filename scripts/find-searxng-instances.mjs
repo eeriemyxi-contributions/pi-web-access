@@ -31,7 +31,8 @@
 //   --probe <text>      search query used to test an instance (default "node.js")
 //   --engines <list>    comma list sent as `engines=` (e.g. "duckduckgo,google cse");
 //                       useful to test an instance without an engine that emits junk
-//   --top <n>           with --write: keep at most n new instances (default 5)
+//   --top <n>           with --write: keep at most n new instances (default 0 = every
+//                       working one); the pool ranks them at runtime anyway
 //   --json              machine-readable output
 //   --write             merge the working instances into searxngBaseUrls
 //   --config <path>     config file to write (default: pi's web-search.json)
@@ -52,7 +53,7 @@ function parseArgs(argv) {
 		timeout: 8_000,
 		probe: DEFAULT_PROBE,
 		engines: "",
-		top: 5,
+		top: 0,
 		json: false,
 		write: false,
 		config: undefined,
@@ -71,7 +72,7 @@ function parseArgs(argv) {
 			case "--timeout": options.timeout = Math.max(1_000, Number(value())); break;
 			case "--probe": options.probe = value(); break;
 			case "--engines": options.engines = value().split(",").map(name => name.trim()).filter(Boolean).join(","); break;
-			case "--top": options.top = Math.max(1, Number(value())); break;
+			case "--top": options.top = Math.max(0, Number(value())); break;
 			case "--config": options.config = value(); break;
 			case "--json": options.json = true; break;
 			case "--write": options.write = true; break;
@@ -323,7 +324,7 @@ function writeConfig(path, config, working, top) {
 	const existing = currentBaseUrls(config);
 	const merged = [...existing];
 	for (const entry of working) {
-		if (merged.length >= existing.length + top) break;
+		if (top > 0 && merged.length >= existing.length + top) break;
 		if (!merged.includes(entry.baseUrl)) merged.push(entry.baseUrl);
 	}
 	if (merged.length === existing.length) {
