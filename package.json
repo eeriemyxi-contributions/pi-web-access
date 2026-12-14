@@ -14,6 +14,7 @@
     "typecheck": "tsc",
     "audit:runtime": "npm audit --omit=dev --omit=peer",
     "build": "node scripts/build.js",
+    "discover:searxng": "node scripts/find-searxng-instances.mjs",
     "prepublishOnly": "npm run build && node scripts/pi-extensions-dist.js dist",
     "postpublish": "node scripts/pi-extensions-dist.js index.ts",
     "release": "node scripts/publish.js"
