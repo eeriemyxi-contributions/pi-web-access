@@ -72,6 +72,11 @@ export interface WebSearchConfig {
 	cloudflareAccountId?: unknown;
 	cloudflareGatewayId?: unknown;
 	cloudflareSearchProvider?: unknown;
+	freellmapiBaseUrl?: unknown;
+	freellmapiApiKey?: unknown;
+	freellmapiEngine?: unknown;
+	freellmapiTopic?: unknown;
+	freellmapiIncludeAnswer?: unknown;
 	tabstackBaseUrl?: unknown;
 	tabstackApiKey?: unknown;
 	tabstackResearchMode?: unknown;
@@ -934,6 +939,8 @@ export function createWebToolCore(host: WebToolCoreHost): WebToolCoreInstance {
 						objective: params.objective,
 						includeContent: params.includeContent,
 						category: params.category,
+						topic: params.topic === "general" || params.topic === "news" ? params.topic : undefined,
+						engine: typeof params.engine === "string" ? params.engine : undefined,
 						signal,
 						extensionContext: ctx,
 						browserCookieConsent,

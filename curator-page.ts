@@ -50,6 +50,7 @@ function buildProviderButtons(
 		{ value: "cloudflare", label: "Cloudflare", available: available.cloudflare },
 		{ value: "tabstack", label: "Tabstack", available: available.tabstack },
 		{ value: "deepseek", label: "DeepSeek", available: available.deepseek },
+		{ value: "freellmapi", label: "FreeLLMAPI", available: available.freellmapi },
 		...(Array.isArray(available.customProviders) ? available.customProviders : []).map(name => ({ value: name, label: name, available: true })),
 	];
 
@@ -737,6 +738,11 @@ main {
   color: #f9e2af;
   background: rgba(249, 226, 175, 0.14);
   border-color: rgba(249, 226, 175, 0.3);
+}
+.provider-tag.provider-freellmapi {
+  color: #94e2d5;
+  background: rgba(148, 226, 213, 0.14);
+  border-color: rgba(148, 226, 213, 0.3);
 }
 .provider-tag.provider-unknown {
   color: var(--fg-muted);
@@ -1462,7 +1468,7 @@ const SCRIPT = `(function() {
   var token = DATA.sessionToken;
   var timeoutSec = DATA.timeout;
   var queries = Array.isArray(DATA.queries) ? DATA.queries : [];
-  var providers = ["auto", "all", "openai", "exa", "brave", "parallel", "parallel-mcp", "tinyfish", "searchinfinity", "querit", "tavily", "firecrawl", "jina", "kagi", "bocha", "ollama", "searxng", "degoog", "duckduckgo", "perplexity", "gemini", "kimi", "anysearch", "xai", "mistral", "valyu", "baizhi", "you", "zai", "keenable", "ceramic", "deepseek", "linkup", "ninerouter", "cloudflare", "tabstack"];
+  var providers = ["auto", "all", "openai", "exa", "brave", "parallel", "parallel-mcp", "tinyfish", "searchinfinity", "querit", "tavily", "firecrawl", "jina", "kagi", "bocha", "ollama", "searxng", "degoog", "duckduckgo", "perplexity", "gemini", "kimi", "anysearch", "xai", "mistral", "valyu", "baizhi", "you", "zai", "keenable", "ceramic", "deepseek", "linkup", "ninerouter", "cloudflare", "tabstack", "freellmapi"];
   var availProviders = DATA.availableProviders && typeof DATA.availableProviders === "object" ? DATA.availableProviders : {};
   // Custom provider names come from config; they are selectable like built-ins and labeled with their name.
   var customProviders = Array.isArray(availProviders.customProviders) ? availProviders.customProviders : [];
@@ -1704,6 +1710,7 @@ const SCRIPT = `(function() {
     if (provider === "ninerouter") return "9router";
     if (provider === "cloudflare") return "Cloudflare";
     if (provider === "deepseek") return "DeepSeek";
+    if (provider === "freellmapi") return "FreeLLMAPI";
     if (customProviders.indexOf(provider) !== -1) return provider;
     return "Unknown";
   }

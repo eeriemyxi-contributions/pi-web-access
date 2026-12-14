@@ -70,6 +70,7 @@ import { isCeramicAvailable } from "./ceramic.ts";
 import { isLinkupAvailable } from "./linkup.ts";
 import { isNineRouterAvailable } from "./ninerouter.ts";
 import { isCloudflareSearchAvailable } from "./cloudflare-search.ts";
+import { isFreeLLMAPIAvailable } from "./freellmapi.ts";
 import { isDeepSeekAvailable } from "./deepseek.ts";
 import { isBaizhiAvailable } from "./baizhi.ts";
 import { isZaiAvailable } from "./zai.ts";
@@ -363,6 +364,7 @@ async function getProviderAvailability(ctx: ExtensionContext): Promise<ProviderA
 		linkup: allowedProviders.has("linkup") && isLinkupAvailable(),
 		ninerouter: allowedProviders.has("ninerouter") && isNineRouterAvailable(),
 		cloudflare: allowedProviders.has("cloudflare") && isCloudflareSearchAvailable(),
+		freellmapi: allowedProviders.has("freellmapi") && isFreeLLMAPIAvailable(),
 		deepseek: allowedProviders.has("deepseek") && isDeepSeekAvailable(),
 	};
 	return {
@@ -474,6 +476,8 @@ interface PendingCurate {
 	domainFilter?: string[];
 	category?: string;
 	objective?: string;
+	topic?: "general" | "news";
+	engine?: string;
 	availableProviders: ProviderAvailability;
 	defaultProvider: SearchProvider;
 	searchProvider: SearchProviderSelection;
@@ -1280,6 +1284,8 @@ export default function (pi: ExtensionAPI) {
 								objective: pc.objective,
 								includeContent: pc.includeContent,
 								category: pc.category,
+						topic: pc.topic,
+						engine: pc.engine,
 								signal: addSearchSignal,
 								extensionContext: ctx,
 							});
@@ -1447,6 +1453,8 @@ export default function (pi: ExtensionAPI) {
 			recencyFilter: Type.Optional(StringEnum(["day", "week", "month", "year"])),
 			domainFilter: Type.Optional(Type.Array(Type.String(), { description: "Prefix - to exclude" })),
 			category: Type.Optional(Type.String({ description: "Exa only, e.g. news" })),
+			topic: Type.Optional(StringEnum(["general", "news"], { description: "FreeLLMAPI only: news or general" })),
+			engine: Type.Optional(Type.String({ description: "FreeLLMAPI only: engine id, or list" })),
 			...(modelProviders.length > 0 ? { model: Type.Optional(Type.String({ description: `Model ID; needs provider ${modelProviders.join(", ")}` })) } : {}) as { model: TOptional<TString> },
 			provider: Type.Optional(Type.String({ description: providerDescription })),
 			// Both non-default workflows write a summary with a model, so the policy leaves nothing to choose.
@@ -1483,6 +1491,8 @@ export default function (pi: ExtensionAPI) {
 					: curatorRunState.resolve(params.workflow, configWorkflow, ctx?.hasUI !== false);
 				const shouldCurate = workflow === "summary-review";
 				const recencyFilter = normalizeRecencyFilter(params.recencyFilter);
+				const searchTopic = params.topic === "general" || params.topic === "news" ? params.topic : undefined;
+				const searchEngine = typeof params.engine === "string" && params.engine.trim() ? params.engine.trim() : undefined;
 
 				if (queryList.length === 0) {
 					return {
@@ -1556,6 +1566,8 @@ export default function (pi: ExtensionAPI) {
 					domainFilter: params.domainFilter,
 					category: params.category,
 					objective: params.objective,
+					topic: searchTopic,
+					engine: searchEngine,
 					availableProviders,
 					defaultProvider,
 					searchProvider,
@@ -1622,6 +1634,8 @@ export default function (pi: ExtensionAPI) {
 							objective: params.objective,
 							includeContent: params.includeContent,
 							category: params.category,
+							topic: searchTopic,
+							engine: searchEngine,
 							signal: searchSignal,
 							extensionContext: ctx,
 						});

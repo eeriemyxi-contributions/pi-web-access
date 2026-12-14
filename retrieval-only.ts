@@ -27,7 +27,7 @@ export const SEARCH_PROVIDER_KINDS = {
 	kagi: "retrieval", ollama: "retrieval", anysearch: "retrieval", valyu: "retrieval",
 	bocha: "retrieval", baizhi: "retrieval", zai: "retrieval", keenable: "retrieval",
 	ceramic: "retrieval", deepseek: "retrieval", linkup: "retrieval", ninerouter: "retrieval",
-	cloudflare: "retrieval",
+	cloudflare: "retrieval", freellmapi: "retrieval",
 } as const satisfies Record<BuiltinSearchProvider, RouteKind>;
 
 export const FETCH_PROVIDER_KINDS = {

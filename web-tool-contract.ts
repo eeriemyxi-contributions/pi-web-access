@@ -50,6 +50,10 @@ export interface WebSearchCallParams {
 	recencyFilter?: RecencyFilter;
 	domainFilter?: string[];
 	category?: string;
+	/** FreeLLMAPI: `news` restricts the gateway's engine selection to news search; other providers ignore it. */
+	topic?: string;
+	/** FreeLLMAPI: engine id from the gateway catalog, or "list" to list engines; omit for automatic gateway routing. */
+	engine?: string;
 	provider?: string | string[];
 	proxy?: string;
 }

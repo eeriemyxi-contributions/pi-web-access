@@ -310,6 +310,7 @@ export function startCuratorServer(
 		if (provider === "ninerouter") return availableProviders.ninerouter;
 		if (provider === "cloudflare") return availableProviders.cloudflare;
 		if (provider === "deepseek") return availableProviders.deepseek;
+		if (provider === "freellmapi") return availableProviders.freellmapi;
 		return availableProviders.customProviders?.includes(provider) ?? false;
 	}
 

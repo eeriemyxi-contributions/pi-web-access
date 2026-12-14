@@ -69,6 +69,8 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
 			recencyFilter: Type.Optional(recencySchema),
 			domainFilter: Type.Optional(domainFilterSchema),
 			category: Type.Optional(Type.String({ description: "Exa only, e.g. news" })),
+			topic: Type.Optional(stringEnum(["general", "news"], "FreeLLMAPI only: general web or news search")),
+			engine: Type.Optional(Type.String({ description: "FreeLLMAPI only: engine id, or \"list\" to list engines; omit for automatic gateway routing" })),
 			provider: Type.Optional(providerSchema),
 			proxy: Type.Optional(proxySchema),
 		}, { additionalProperties: false }),

@@ -23,6 +23,8 @@ export interface SearchResult {
 	snippet: string;
 	/** "generated" when the snippet is text from the provider's own answer around a citation, not text from the page. */
 	snippetSource?: "generated";
+	/** Provider-supplied relevance score, when the provider returns one (FreeLLMAPI). */
+	score?: number;
 }
 
 export interface SearchResponse {
