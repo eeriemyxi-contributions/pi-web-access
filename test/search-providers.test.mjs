@@ -851,6 +851,64 @@ test("SearXNG pool treats an anti-bot page as a failed instance instead of empty
 	assert.match(output.state.instances["http://127.0.0.1:8443"].lastError, /bot check/);
 });
 
+test("SearXNG drops click-stub URLs and excluded engines", async () => {
+	const home = await mkdtemp(join(tmpdir(), "pi-web-access-searxng-engines-"));
+	const child = runChild(`
+		const { writeFileSync } = await import("node:fs");
+		writeFileSync(${JSON.stringify(home)} + "/web-search.json", JSON.stringify({
+			searxngBaseUrl: "http://127.0.0.1:8443",
+			searxngExcludeEngines: ["brave"],
+		}));
+		globalThis.fetch = async () => new Response(JSON.stringify({ results: [
+			{ title: "Tracking stub", url: "http:///go/v1/AWJp0Kbc", content: "brave stub", engine: "brave" },
+			{ title: "Brave result", url: "https://example.com/brave", content: "brave", engine: "brave" },
+			{ title: "Google result", url: "https://example.com/google", content: "google", engine: "google cse" },
+			{ title: "DuckDuckGo result", url: "https://example.com/ddg", content: "ddg", engine: "duckduckgo" },
+		] }), { status: 200, headers: { "content-type": "application/json" } });
+		const { searchWithSearXNG } = await import(${JSON.stringify(searxngModuleUrl)});
+		const result = await searchWithSearXNG("engines", { numResults: 5 });
+		console.log(JSON.stringify({ result }));
+	`, {
+		HOME: home,
+		USERPROFILE: home,
+		PI_CODING_AGENT_DIR: home,
+		SEARXNG_STATE_PATH: join(home, "searxng-state.json"),
+	});
+
+	assert.equal(child.status, 0, child.stderr);
+	const output = JSON.parse(child.stdout.trim());
+	assert.deepEqual(output.result.results.map(entry => entry.url), ["https://example.com/google", "https://example.com/ddg"]);
+});
+
+test("SearXNG sends the configured engine allowlist", async () => {
+	const home = await mkdtemp(join(tmpdir(), "pi-web-access-searxng-engines-list-"));
+	const child = runChild(`
+		const { writeFileSync } = await import("node:fs");
+		writeFileSync(${JSON.stringify(home)} + "/web-search.json", JSON.stringify({
+			searxngBaseUrl: "http://127.0.0.1:8443",
+			searxngEngines: ["duckduckgo", "google cse"],
+		}));
+		const calls = [];
+		globalThis.fetch = async (url) => {
+			calls.push(String(url));
+			return new Response(JSON.stringify({ results: [{ title: "Hit", url: "https://example.com/hit", content: "hit", engine: "duckduckgo" }] }), { status: 200, headers: { "content-type": "application/json" } });
+		};
+		const { searchWithSearXNG } = await import(${JSON.stringify(searxngModuleUrl)});
+		const result = await searchWithSearXNG("engines list");
+		console.log(JSON.stringify({ calls, result }));
+	`, {
+		HOME: home,
+		USERPROFILE: home,
+		PI_CODING_AGENT_DIR: home,
+		SEARXNG_STATE_PATH: join(home, "searxng-state.json"),
+	});
+
+	assert.equal(child.status, 0, child.stderr);
+	const output = JSON.parse(child.stdout.trim());
+	assert.equal(output.calls[0], "http://127.0.0.1:8443/search?q=engines+list&format=json&engines=duckduckgo%2Cgoogle+cse");
+	assert.equal(output.result.results.length, 1);
+});
+
 test("SearXNG pool reports empty results from a healthy instance instead of failing", async () => {
 	const home = await mkdtemp(join(tmpdir(), "pi-web-access-searxng-empty-"));
 	const child = runChild(`

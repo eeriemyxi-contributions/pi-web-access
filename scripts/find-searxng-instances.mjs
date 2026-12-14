@@ -29,6 +29,8 @@
 //   --concurrency <n>   parallel checks (default 4)
 //   --timeout <ms>      per-request timeout (default 8000)
 //   --probe <text>      search query used to test an instance (default "node.js")
+//   --engines <list>    comma list sent as `engines=` (e.g. "duckduckgo,google cse");
+//                       useful to test an instance without an engine that emits junk
 //   --top <n>           with --write: keep at most n new instances (default 5)
 //   --json              machine-readable output
 //   --write             merge the working instances into searxngBaseUrls
@@ -49,6 +51,7 @@ function parseArgs(argv) {
 		concurrency: 4,
 		timeout: 8_000,
 		probe: DEFAULT_PROBE,
+		engines: "",
 		top: 5,
 		json: false,
 		write: false,
@@ -67,6 +70,7 @@ function parseArgs(argv) {
 			case "--concurrency": options.concurrency = Math.max(1, Number(value())); break;
 			case "--timeout": options.timeout = Math.max(1_000, Number(value())); break;
 			case "--probe": options.probe = value(); break;
+			case "--engines": options.engines = value().split(",").map(name => name.trim()).filter(Boolean).join(","); break;
 			case "--top": options.top = Math.max(1, Number(value())); break;
 			case "--config": options.config = value(); break;
 			case "--json": options.json = true; break;
@@ -231,6 +235,13 @@ function looksLikeSearxng(body) {
 
 const WALL_PATTERN = /anubis|substation|checking your browser|just a moment|verifying your browser|javascript required|enable javascript|captcha/i;
 const RESULT_ARTICLE = /<article[^>]*class="[^"]*result/gi;
+/** A result URL that does not resolve to a real host (Brave's `/go/v1/...` click stubs). */
+const BAD_URL = /^(?!https?:\/\/[^/]).*/i;
+
+function resultQuery(options) {
+	const query = `q=${encodeURIComponent(options.probe)}`;
+	return options.engines ? `${query}&engines=${encodeURIComponent(options.engines)}` : query;
+}
 
 async function checkInstance(baseUrl, options) {
 	const home = await fetchWithTimeout(`${baseUrl}/`, { timeoutMs: options.timeout });
@@ -238,8 +249,8 @@ async function checkInstance(baseUrl, options) {
 	if (home.status !== 200) return { baseUrl, mode: `http-${home.status || "error"}`, status: home.status, latencyMs: home.latencyMs, note: home.error };
 	if (!looksLikeSearxng(home.body)) return { baseUrl, mode: "not-searxng", status: home.status, latencyMs: home.latencyMs };
 
-	const query = encodeURIComponent(options.probe);
-	const json = await fetchWithTimeout(`${baseUrl}/search?q=${query}&format=json`, { accept: "application/json", timeoutMs: options.timeout });
+	const query = resultQuery(options);
+	const json = await fetchWithTimeout(`${baseUrl}/search?${query}&format=json`, { accept: "application/json", timeoutMs: options.timeout });
 	// Some instances answer the JSON request with the HTML page or a 403 gate; both mean
 	// "no JSON", and the HTML page is checked next. A 429 stops here: do not retry a host
 	// that just told you to back off.
@@ -247,14 +258,18 @@ async function checkInstance(baseUrl, options) {
 	if (json.status === 200 && /json/i.test(json.contentType)) {
 		try {
 			const parsed = JSON.parse(json.body);
-			const count = Array.isArray(parsed.results) ? parsed.results.length : 0;
-			if (count > 0) return { baseUrl, mode: "json", status: 200, count, latencyMs: json.latencyMs };
+			const all = Array.isArray(parsed.results) ? parsed.results : [];
+			const usable = all.filter(entry => !BAD_URL.test(String(entry?.url ?? "")));
+			if (usable.length > 0) {
+				const junk = all.length - usable.length;
+				return { baseUrl, mode: "json", status: 200, count: usable.length, junk, engines: [...new Set(all.map(entry => entry?.engine).filter(Boolean))], latencyMs: json.latencyMs };
+			}
 		} catch {
 			// fall through to HTML
 		}
 	}
 
-	const html = await fetchWithTimeout(`${baseUrl}/search?q=${query}`, { timeoutMs: options.timeout });
+	const html = await fetchWithTimeout(`${baseUrl}/search?${query}`, { timeoutMs: options.timeout });
 	if (html.status === 429) return { baseUrl, mode: "rate-limited", status: 429, latencyMs: html.latencyMs };
 	if (html.status !== 200) return { baseUrl, mode: `http-${html.status || "error"}`, status: html.status, latencyMs: html.latencyMs, note: html.error };
 	const count = (html.body.match(RESULT_ARTICLE) ?? []).length;
@@ -278,7 +293,8 @@ async function mapWithConcurrency(items, concurrency, worker) {
 
 function rank(a, b) {
 	const modeRank = (entry) => entry.mode === "json" ? 0 : entry.mode === "html" ? 1 : 2;
-	return modeRank(a) - modeRank(b) || a.latencyMs - b.latencyMs;
+	const junkRank = (entry) => (entry.junk ?? 0) > 0 ? 1 : 0;
+	return modeRank(a) - modeRank(b) || junkRank(a) - junkRank(b) || a.latencyMs - b.latencyMs;
 }
 
 function readConfig(path) {
@@ -367,9 +383,10 @@ async function main() {
 	if (options.json) {
 		process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
 	} else {
-		process.stdout.write(`${summary.working} working of ${summary.checked} checked (${summary.json} JSON, ${summary.html} HTML-only)\n\n`);
+		process.stdout.write(`${summary.working} working of ${summary.checked} checked (${summary.json} JSON, ${summary.html} HTML-only; ${working.filter(entry => (entry.junk ?? 0) > 0).length} with junk URLs)\n\n`);
 		for (const entry of working) {
-			process.stdout.write(`${entry.mode === "json" ? "json" : "html"}  ${String(entry.latencyMs).padStart(5)}ms  ${String(entry.count).padStart(3)} results  ${entry.baseUrl}\n`);
+			const junk = (entry.junk ?? 0) > 0 ? ` (+${entry.junk} junk)` : "";
+			process.stdout.write(`${entry.mode === "json" ? "json" : "html"}  ${String(entry.latencyMs).padStart(5)}ms  ${String(entry.count).padStart(3)} results${junk}  ${entry.baseUrl}\n`);
 		}
 		if (working.length === 0) {
 			process.stdout.write("No working instance found; try --limit more, or --source searx.space for opted-in instances.\n");

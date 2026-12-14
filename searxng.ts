@@ -24,6 +24,8 @@ interface WebSearchConfig {
 	searxngBaseUrl?: unknown;
 	searxngBaseUrls?: unknown;
 	searxngHeaders?: unknown;
+	searxngEngines?: unknown;
+	searxngExcludeEngines?: unknown;
 }
 
 interface NormalizedDomainFilters {
@@ -35,6 +37,8 @@ interface SearXNGResult {
 	title?: string;
 	url?: string;
 	content?: string;
+	engine?: string;
+	engines?: string[];
 }
 
 interface SearXNGResponse {
@@ -144,6 +148,27 @@ function normalizeHeaders(value: unknown): Record<string, string> {
 
 function getConfiguredHeaders(): Record<string, string> {
 	return normalizeHeaders(loadConfig().searxngHeaders);
+}
+
+function parseEngineList(value: unknown): string[] {
+	const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+	return raw
+		.filter((entry): entry is string => typeof entry === "string")
+		.map(entry => entry.trim())
+		.filter(entry => entry.length > 0);
+}
+
+/** Optional per-request engine allowlist, sent as `engines=`: instances without the
+ * engine simply return fewer hits. */
+function getIncludedEngines(): string[] {
+	return parseEngineList(loadConfig().searxngEngines);
+}
+
+/** Optional engine denylist applied to JSON results by name. Some instances enable
+ * engines that emit click-tracker URLs (Brave's `/go/v1/...`), which are useless as
+ * citations; filtering locally keeps every instance in the pool usable. */
+function getExcludedEngines(): Set<string> {
+	return new Set(parseEngineList(loadConfig().searxngExcludeEngines).map(name => name.toLowerCase()));
 }
 
 function mergeDefaultHeaders(configured: Record<string, string>, accept = "application/json"): Record<string, string> {
@@ -413,14 +438,38 @@ function buildSearchUrl(baseUrl: string, searchQuery: string, timeRange: string 
 	url.searchParams.set("q", searchQuery);
 	if (format) url.searchParams.set("format", format);
 	if (timeRange) url.searchParams.set("time_range", timeRange);
+	const engines = getIncludedEngines();
+	if (engines.length > 0) url.searchParams.set("engines", engines.join(","));
 	return url;
 }
 
+/** A result must resolve to a real page; engines that emit relative redirect stubs
+ * (`http:///go/v1/...`) produce unusable citations. */
+function isUsableResultUrl(value: unknown): boolean {
+	if (typeof value !== "string" || !value) return false;
+	try {
+		const url = new URL(value);
+		return (url.protocol === "http:" || url.protocol === "https:") && url.hostname.length > 0;
+	} catch {
+		return false;
+	}
+}
+
+function isExcludedEngine(item: SearXNGResult, excluded: ReadonlySet<string>): boolean {
+	if (excluded.size === 0) return false;
+	const names = [item.engine, ...(item.engines ?? [])]
+		.filter((name): name is string => typeof name === "string")
+		.map(name => name.toLowerCase());
+	return names.some(name => excluded.has(name));
+}
+
 function mapResults(items: SearXNGResult[] | undefined, filters: NormalizedDomainFilters, numResults: number): SearchResult[] {
+	const excluded = getExcludedEngines();
 	const results: SearchResult[] = [];
 	for (const item of items ?? []) {
-		if (!item.url || !matchesDomainFilters(item.url, filters)) continue;
-		results.push({ title: item.title || item.url, url: item.url, snippet: item.content || "" });
+		if (!isUsableResultUrl(item.url) || !matchesDomainFilters(item.url as string, filters)) continue;
+		if (isExcludedEngine(item, excluded)) continue;
+		results.push({ title: item.title || (item.url as string), url: item.url as string, snippet: item.content || "" });
 		if (results.length >= numResults) break;
 	}
 	return results;
@@ -472,6 +521,11 @@ async function searchSearXNGJSON(baseUrl: string, searchQuery: string, timeRange
 	return { status: response.status, results: mapResults(data.results, filters, numResults), answers };
 }
 
+/** `http:///go/v1/...` is a click stub, not a page. Relative hrefs are fine. */
+function isUsableHref(href: string): boolean {
+	return /^https?:/i.test(href) ? /^https?:\/\/[^/\s]/i.test(href) : true;
+}
+
 // The HTML results page carries the same hits as the JSON API: one `article.result` per
 // hit with a link, an `h3` title and `p.content` snippet. Themes vary, so the first
 // result-ish link in each container is used when the preferred selectors miss.
@@ -493,7 +547,7 @@ async function searchSearXNGHTML(baseUrl: string, searchQuery: string, timeRange
 		if (classes?.contains("result--ad") || classes?.contains("result-no-result") || classes?.contains("no-results")) continue;
 		const anchor = container.querySelector("a.url_header") ?? container.querySelector("h3 a") ?? container.querySelector("a[href]");
 		const href = anchor?.getAttribute("href")?.trim() ?? "";
-		if (!href) continue;
+		if (!href || !isUsableHref(href)) continue;
 		let resultUrl: URL;
 		try {
 			resultUrl = new URL(href, baseUrl);
