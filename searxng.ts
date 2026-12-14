@@ -100,8 +100,8 @@ function getConfiguredHeaders(): Record<string, string> {
 	return normalizeHeaders(loadConfig().searxngHeaders);
 }
 
-function mergeDefaultHeaders(configured: Record<string, string>): Record<string, string> {
-	const headers: Record<string, string> = { Accept: "application/json" };
+function mergeDefaultHeaders(configured: Record<string, string>, accept = "application/json"): Record<string, string> {
+	const headers: Record<string, string> = { Accept: accept };
 	for (const [name, value] of Object.entries(configured)) {
 		for (const existing of Object.keys(headers)) {
 			if (existing.toLowerCase() === name.toLowerCase()) delete headers[existing];
@@ -167,6 +167,33 @@ function mapTimeRange(recencyFilter: SearchOptions["recencyFilter"]): string | n
 		: null;
 }
 
+// SearXNG only serves JSON when `search.formats` lists it. Instances that leave it
+// off answer the JSON request with 403 (or an HTML error page), so remember that per
+// base URL and go straight to the HTML page on later searches instead of paying for
+// the doomed JSON request every time. The entry expires so enabling JSON later is
+// picked up without restarting Pi.
+const HTML_ONLY_TTL_MS = 30 * 60_000;
+const htmlOnlyUntil = new Map<string, number>();
+
+function isHTMLOnly(baseUrl: string): boolean {
+	const until = htmlOnlyUntil.get(baseUrl);
+	if (until === undefined) return false;
+	if (until <= Date.now()) {
+		htmlOnlyUntil.delete(baseUrl);
+		return false;
+	}
+	return true;
+}
+
+function rememberJSONDisabled(baseUrl: string): void {
+	htmlOnlyUntil.set(baseUrl, Date.now() + HTML_ONLY_TTL_MS);
+}
+
+/** Clears the JSON-disabled cache (tests, and a base-URL change resets it naturally). */
+export function resetSearXNGFormatCache(): void {
+	htmlOnlyUntil.clear();
+}
+
 export function isSearXNGAvailable(): boolean {
 	const baseUrl = getBaseUrl();
 	if (baseUrl === null) return false;
@@ -174,59 +201,157 @@ export function isSearXNGAvailable(): boolean {
 	return true;
 }
 
+function collapse(value: unknown): string {
+	return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+
+function answerText(results: readonly SearchResult[], answers: readonly string[] = []): string {
+	return [...answers, ...results.map(result => result.snippet
+		? `${result.snippet}\nSource: ${result.title} (${result.url})`
+		: `Source: ${result.title} (${result.url})`)].join("\n\n");
+}
+
+class JSONDisabledError extends Error {}
+
+async function requestSearXNG(url: URL, accept: string, options: SearchOptions): Promise<Response> {
+	return fetchRemoteUrl(url, {
+		method: "GET",
+		headers: mergeDefaultHeaders(getConfiguredHeaders(), accept),
+		signal: options.signal
+			? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS), options.signal])
+			: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
+	}, {
+		...loadSsrfConfig(),
+		allowLoopback: isLoopbackHostname(url.hostname),
+		onRedirect: ({ from, to, init }) => from.origin === to.origin ? init : { ...init, headers: { Accept: accept } },
+	});
+}
+
+interface SearXNGPage {
+	status: number;
+	results: SearchResult[];
+	answers: string[];
+}
+
+function buildSearchUrl(baseUrl: string, searchQuery: string, timeRange: string | null, format?: string): URL {
+	const url = new URL(`${baseUrl}/search`);
+	url.searchParams.set("q", searchQuery);
+	if (format) url.searchParams.set("format", format);
+	if (timeRange) url.searchParams.set("time_range", timeRange);
+	return url;
+}
+
+function mapResults(items: SearXNGResult[] | undefined, filters: NormalizedDomainFilters, numResults: number): SearchResult[] {
+	const results: SearchResult[] = [];
+	for (const item of items ?? []) {
+		if (!item.url || !matchesDomainFilters(item.url, filters)) continue;
+		results.push({ title: item.title || item.url, url: item.url, snippet: item.content || "" });
+		if (results.length >= numResults) break;
+	}
+	return results;
+}
+
+async function searchSearXNGJSON(baseUrl: string, searchQuery: string, timeRange: string | null, filters: NormalizedDomainFilters, numResults: number, options: SearchOptions): Promise<SearXNGPage> {
+	const response = await requestSearXNG(buildSearchUrl(baseUrl, searchQuery, timeRange, "json"), "application/json", options);
+	if (!response.ok) {
+		const errorText = await response.text();
+		// Instances with JSON left out of `search.formats` answer 403 (or another 4xx with an HTML body).
+		if (response.status === 403 || response.status === 404 || (response.status === 400 && /format|json/i.test(errorText))) {
+			throw new JSONDisabledError(`SearXNG does not serve JSON (HTTP ${response.status})`);
+		}
+		throw new Error(`SearXNG search error ${response.status}: ${errorText.slice(0, 300)}`);
+	}
+
+	let body: string;
+	try {
+		body = await response.text();
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		throw new Error(`SearXNG returned invalid JSON: ${message}`);
+	}
+	const contentType = response.headers.get("content-type");
+	if (contentType?.toLowerCase().includes("html") || body.trimStart().startsWith("<")) {
+		throw new JSONDisabledError("SearXNG answered the JSON request with an HTML page");
+	}
+
+	let data: SearXNGResponse;
+	try {
+		data = JSON.parse(body) as SearXNGResponse;
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		throw new Error(`SearXNG returned invalid JSON: ${message}`);
+	}
+
+	const answers = (data.answers ?? [])
+		.filter((answer): answer is string => typeof answer === "string" && answer.trim().length > 0)
+		.map(answer => answer.trim());
+	return { status: response.status, results: mapResults(data.results, filters, numResults), answers };
+}
+
+// The HTML results page carries the same hits as the JSON API: one `article.result` per
+// hit with a link, an `h3` title and `p.content` snippet. Themes vary, so the first
+// result-ish link in each container is used when the preferred selectors miss.
+async function searchSearXNGHTML(baseUrl: string, searchQuery: string, timeRange: string | null, filters: NormalizedDomainFilters, numResults: number, options: SearchOptions): Promise<SearXNGPage> {
+	const response = await requestSearXNG(buildSearchUrl(baseUrl, searchQuery, timeRange), "text/html", options);
+	if (!response.ok) {
+		const errorText = await response.text();
+		throw new Error(`SearXNG HTML search error ${response.status}: ${errorText.slice(0, 300)}`);
+	}
+
+	const { parseHTML } = await import("linkedom");
+	const { document } = parseHTML(await response.text());
+	const results: SearchResult[] = [];
+	const seen = new Set<string>();
+	for (const container of document.querySelectorAll("article.result, .result")) {
+		const classes = container.classList;
+		if (classes?.contains("result--ad") || classes?.contains("result-no-result") || classes?.contains("no-results")) continue;
+		const anchor = container.querySelector("a.url_header") ?? container.querySelector("h3 a") ?? container.querySelector("a[href]");
+		const href = anchor?.getAttribute("href")?.trim() ?? "";
+		if (!href) continue;
+		let resultUrl: URL;
+		try {
+			resultUrl = new URL(href, baseUrl);
+		} catch {
+			continue;
+		}
+		if (resultUrl.protocol !== "http:" && resultUrl.protocol !== "https:") continue;
+		if (seen.has(resultUrl.href)) continue;
+		seen.add(resultUrl.href);
+		if (!matchesDomainFilters(resultUrl.href, filters)) continue;
+		results.push({
+			title: collapse(container.querySelector("h3")?.textContent) || collapse(anchor?.textContent) || resultUrl.href,
+			url: resultUrl.href,
+			snippet: collapse(container.querySelector("p.content, .result-content")?.textContent),
+		});
+		if (results.length >= numResults) break;
+	}
+	return { status: response.status, results, answers: [] };
+}
+
 export async function searchWithSearXNG(query: string, options: SearchOptions = {}): Promise<SearchResponse> {
 	const baseUrl = requireBaseUrl();
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const filters = normalizeDomainFilters(options.domainFilter);
 	const searchQuery = buildSearXNGQuery(query, filters);
-	const url = new URL(`${baseUrl}/search`);
-	url.searchParams.set("q", searchQuery);
-	url.searchParams.set("format", "json");
 	const timeRange = mapTimeRange(options.recencyFilter);
-	if (timeRange) url.searchParams.set("time_range", timeRange);
 	const activityId = activityMonitor.logStart({ type: "api", query: searchQuery });
 
 	try {
-		const headers = mergeDefaultHeaders(getConfiguredHeaders());
-		const response = await fetchRemoteUrl(url, {
-			method: "GET",
-			headers,
-			signal: options.signal
-				? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS), options.signal])
-				: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
-		}, {
-			...loadSsrfConfig(),
-			allowLoopback: isLoopbackHostname(url.hostname),
-			onRedirect: ({ from, to, init }) => from.origin === to.origin ? init : { ...init, headers: { Accept: "application/json" } },
-		});
-
-		if (!response.ok) {
-			activityMonitor.logError(activityId, `HTTP ${response.status}`);
-			const errorText = await response.text();
-			throw new Error(`SearXNG search error ${response.status}: ${errorText.slice(0, 300)}`);
+		if (!isHTMLOnly(baseUrl)) {
+			try {
+				const page = await searchSearXNGJSON(baseUrl, searchQuery, timeRange, filters, numResults, options);
+				activityMonitor.logComplete(activityId, page.status);
+				return { answer: answerText(page.results, page.answers), results: page.results };
+			} catch (err) {
+				if (!(err instanceof JSONDisabledError)) throw err;
+				// Cache it so later searches skip the JSON request entirely.
+				rememberJSONDisabled(baseUrl);
+			}
 		}
 
-		let data: SearXNGResponse;
-		try {
-			data = await response.json() as SearXNGResponse;
-		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			throw new Error(`SearXNG returned invalid JSON: ${message}`);
-		}
-
-		activityMonitor.logComplete(activityId, response.status);
-		const results: SearchResult[] = [];
-		for (const item of data.results ?? []) {
-			if (!item.url || !matchesDomainFilters(item.url, filters)) continue;
-			results.push({ title: item.title || item.url, url: item.url, snippet: item.content || "" });
-			if (results.length >= numResults) break;
-		}
-
-		const answerParts = (data.answers ?? []).filter((answer): answer is string => typeof answer === "string" && answer.trim().length > 0).map(answer => answer.trim());
-		answerParts.push(...results.map(result => result.snippet
-			? `${result.snippet}\nSource: ${result.title} (${result.url})`
-			: `Source: ${result.title} (${result.url})`));
-		return { answer: answerParts.join("\n\n"), results };
+		const page = await searchSearXNGHTML(baseUrl, searchQuery, timeRange, filters, numResults, options);
+		activityMonitor.logComplete(activityId, page.status);
+		return { answer: answerText(page.results), results: page.results };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		if (message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
